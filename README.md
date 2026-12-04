@@ -53,10 +53,13 @@ The data in these screenshots is made up. `scripts/screenshots.sh` takes them ag
 
 ```sh
 brew tap paour/aguin https://github.com/paour/aguin
+brew trust --cask paour/aguin/aguin
 brew install --cask aguin
 ```
 
-The repository is not named `homebrew-…`, so `brew tap` needs its URL. The cask installs `Aguin.app` in `/Applications` and links the `aguin` command into the Homebrew `bin` directory.
+The repository is not named `homebrew-…`, so `brew tap` needs its URL. Homebrew does not load a cask from a tap that is not official until you trust it. Without `brew trust`, the install stops with "Refusing to load cask paour/aguin/aguin from untrusted tap paour/aguin". The command above trusts only the Aguin cask. To trust the whole tap, including casks that it can contain in the future, use `brew trust paour/aguin`.
+
+The cask installs `Aguin.app` in `/Applications` and links the `aguin` command into the Homebrew `bin` directory.
 
 ### macOS from the release archive
 
