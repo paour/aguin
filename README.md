@@ -12,6 +12,22 @@ Aguin is a desktop app that shows your [atuin](https://atuin.sh/) shell history 
 
 Aguin opens the atuin databases read-only. It does not change your history, and it updates the view when atuin writes new rows.
 
+## Screenshots
+
+The shell history, with commands from three machines and the details of a failed command:
+
+![The shell history tab](docs/screenshots/history.png)
+
+An agent thread, with its tool calls, a failed test run and the summary in Markdown:
+
+![The agent threads tab](docs/screenshots/threads.png)
+
+A search for "backoff" in all threads, with the matches marked in the open thread:
+
+![A search in the agent threads](docs/screenshots/search.png)
+
+The data in these screenshots is made up. `scripts/screenshots.sh` takes them again from the data of `scripts/demo-data.py`.
+
 ## Why
 
 - **Searching the shell history is easier with a window.** The atuin TUI is good for finding a command to run again. It is less good for reading many results, filtering by directory, host or exit status, and seeing the details of each command at the same time.
