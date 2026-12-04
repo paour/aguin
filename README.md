@@ -12,6 +12,20 @@ Aguin is a desktop app that shows your [atuin](https://atuin.sh/) shell history 
 
 Aguin opens the atuin databases read-only. It does not change your history, and it updates the view when atuin writes new rows.
 
+## Why
+
+- **Searching the shell history is easier with a window.** The atuin TUI is good for finding a command to run again. It is less good for reading many results, filtering by directory, host or exit status, and seeing the details of each command at the same time.
+- **Atuin Desktop is abandoned.** It was the desktop app for atuin (but not your history or agent threads), and there is no maintained replacement.
+- **The search in Claude Code is very poor.** It is hard to find an earlier session from its content. atuin now captures agent threads (multiple agents on multiple hosts), and Aguin lets you search their full text, including tool calls and their output.
+
+## Features
+
+- **Shell history tab:** search by command text, filter by directory, host and exit status, and see the details of the selected command.
+- **Agent threads tab:** list the threads, show or hide subagent threads, read a transcript with Markdown, diffs and foldable tool calls, find text in one thread, or search all threads.
+- Native menus and keyboard shortcuts on macOS (Cmd+1 and Cmd+2 for the tabs, Cmd+F to find, Cmd+Shift+F to search all threads, Cmd+G and Cmd+Shift+G for the next and previous match).
+- Light and dark mode follow the system.
+- The app remembers the tab, the filters and the selection between starts.
+
 ## Screenshots
 
 The shell history, with commands from three machines and the details of a failed command:
@@ -27,20 +41,6 @@ A search for "backoff" in all threads, with the matches marked in the open threa
 ![A search in the agent threads](docs/screenshots/search.png)
 
 The data in these screenshots is made up. `scripts/screenshots.sh` takes them again from the data of `scripts/demo-data.py`.
-
-## Why
-
-- **Searching the shell history is easier with a window.** The atuin TUI is good for finding a command to run again. It is less good for reading many results, filtering by directory, host or exit status, and seeing the details of each command at the same time.
-- **Atuin Desktop is abandoned.** It was the desktop app for atuin (but not your history or agent threads), and there is no maintained replacement.
-- **The search in Claude Code is very poor.** It is hard to find an earlier session from its content. atuin now captures agent threads (multiple agents on multiple hosts), and Aguin lets you search their full text, including tool calls and their output.
-
-## Features
-
-- **Shell history tab:** search by command text, filter by directory, host and exit status, and see the details of the selected command.
-- **Agent threads tab:** list the threads, show or hide subagent threads, read a transcript with Markdown, diffs and foldable tool calls, find text in one thread, or search all threads.
-- Native menus and keyboard shortcuts on macOS (Cmd+1 and Cmd+2 for the tabs, Cmd+F to find, Cmd+Shift+F to search all threads, Cmd+G and Cmd+Shift+G for the next and previous match).
-- Light and dark mode follow the system.
-- The app remembers the tab, the filters and the selection between starts.
 
 ## Requirements
 
