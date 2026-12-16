@@ -2,6 +2,12 @@ use std::collections::{HashMap, HashSet};
 
 use crate::threads_db::{Block, Message, Role};
 
+/// The longest text that counts as a remark between two tool uses. Nearly all of them are
+/// under 200 characters, and the replies that end a turn are much longer.
+const MAX_REMARK_CHARS: usize = 300;
+/// A run's title names this many tools.
+const MAX_TOOL_NAMES: usize = 4;
+
 /// A block's message seq and position, which keeps its folded state across reloads.
 pub type BlockId = (i64, usize);
 
@@ -64,7 +70,7 @@ pub struct Run {
 #[derive(Debug, PartialEq, Eq)]
 pub enum RowKind {
     Block,
-    /// The title that a run of tool calls and thinking folds into.
+    /// The title that a run of tool calls, thinking and remarks folds into.
     Run(Run),
     /// A block in the run that starts at this block.
     InRun(BlockId),
@@ -94,7 +100,7 @@ impl Row {
 /// The transcript's blocks in order, with a title row before each run of two or more blocks of
 /// agent work. A lone tool call has a one-line title of its own, so it needs no second one.
 pub fn rows(messages: &[Message]) -> Vec<Row> {
-    let blocks: Vec<(At, &Role, &Block)> = messages
+    let mut blocks: Vec<(At, &Role, &Block, bool)> = messages
         .iter()
         .enumerate()
         .flat_map(|(index, message)| {
@@ -104,16 +110,17 @@ pub fn rows(messages: &[Message]) -> Vec<Row> {
                     seq: message.seq,
                     block,
                 };
-                (at, &message.role, b)
+                (at, &message.role, b, is_work(&message.role, b))
             })
         })
         .collect();
+    fold_remarks(&mut blocks);
     let mut rows = Vec::with_capacity(blocks.len());
     let mut last_role: Option<&Role> = None;
-    for part in blocks.chunk_by(|a, b| is_work(a.1, a.2) && is_work(b.1, b.2)) {
-        let (first, role, _) = part[0];
+    for part in blocks.chunk_by(|a, b| a.3 && b.3) {
+        let (first, role, ..) = part[0];
         let mut speaker = last_role.is_none_or(|last| !same_speaker(last, role));
-        let run = (part.len() > 1).then(|| run(part.iter().map(|(_, _, block)| *block)));
+        let run = (part.len() > 1).then(|| run(part.iter().map(|(_, _, block, _)| *block)));
         let in_run = run.is_some();
         if let Some(run) = run {
             rows.push(Row {
@@ -133,9 +140,37 @@ pub fn rows(messages: &[Message]) -> Vec<Row> {
             speaker,
             height: None,
         }));
-        last_role = part.last().map(|(_, role, _)| *role);
+        last_role = part.last().map(|(_, role, ..)| *role);
     }
     rows
+}
+
+/// Marks the remarks that have a tool use before and after them in the same turn, so that they
+/// fold with the work around them. The last text of a turn is its reply and stays in view.
+fn fold_remarks(blocks: &mut [(At, &Role, &Block, bool)]) {
+    let mut last_tool = None;
+    for index in 0..blocks.len() {
+        let (_, role, block, work) = blocks[index];
+        if work && matches!(block, Block::Tool(_) | Block::Output(_)) {
+            if let Some(last) = last_tool {
+                for (.., folds) in &mut blocks[last..index] {
+                    *folds = true;
+                }
+            }
+            last_tool = Some(index);
+        } else if !work && !is_remark(role, block) {
+            last_tool = None;
+        }
+    }
+}
+
+/// One short paragraph from the agent.
+fn is_remark(role: &Role, block: &Block) -> bool {
+    let Block::Text(text) = block else {
+        return false;
+    };
+    let text = text.trim();
+    *role == Role::Assistant && !text.contains('\n') && text.chars().nth(MAX_REMARK_CHARS).is_none()
 }
 
 /// Keeps the heights of the rows that a reloaded transcript still has.
@@ -163,7 +198,7 @@ fn same_speaker(a: &Role, b: &Role) -> bool {
 
 fn run<'a>(blocks: impl Iterator<Item = &'a Block>) -> Run {
     let mut names: Vec<(&str, usize)> = Vec::new();
-    let (mut calls, mut outputs, mut unknown, mut failed) = (0, 0, 0, 0);
+    let (mut calls, mut outputs, mut remarks, mut unknown, mut failed) = (0, 0, 0, 0, 0);
     let mut thinking = false;
     for block in blocks {
         match block {
@@ -182,17 +217,23 @@ fn run<'a>(blocks: impl Iterator<Item = &'a Block>) -> Run {
                 failed += usize::from(output.error);
             }
             Block::Reasoning(_) => thinking = true,
+            Block::Text(_) => remarks += 1,
             _ => unknown += 1,
         }
     }
     names.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
-    let names: Vec<String> = names
+    let more = names.len().saturating_sub(MAX_TOOL_NAMES);
+    let mut names: Vec<String> = names
         .into_iter()
+        .take(MAX_TOOL_NAMES)
         .map(|(name, count)| match count {
             1 => name.to_owned(),
             _ => format!("{name} ×{count}"),
         })
         .collect();
+    if more > 0 {
+        names.push(format!("{more} more"));
+    }
     let mut parts = Vec::new();
     if calls > 0 {
         parts.push(format!(
@@ -203,6 +244,9 @@ fn run<'a>(blocks: impl Iterator<Item = &'a Block>) -> Run {
     }
     if outputs > 0 {
         parts.push(count(outputs, "tool output"));
+    }
+    if remarks > 0 {
+        parts.push(count(remarks, "remark"));
     }
     if unknown > 0 {
         parts.push(count(unknown, "unknown block"));
@@ -270,7 +314,7 @@ mod tests {
             (Role::Assistant, tool("Bash", true)),
             (Role::Tool, Block::Output(ToolOutput::default())),
             (Role::Assistant, tool("mcp__docs__Bash", false)),
-            (Role::Assistant, text("Done")),
+            (Role::Assistant, text("Done.\n\nIt works.")),
             (Role::Assistant, tool("Bash", false)),
             (Role::User, text("Thanks")),
         ]);
@@ -307,6 +351,68 @@ mod tests {
                 text: "3 tool calls: Bash ×2, Read · 1 tool output · thinking".into(),
                 failed: 1,
             })
+        );
+    }
+
+    /// The rows as one letter each: a title, a block in its run, or a block on its own.
+    fn shape(blocks: Vec<(Role, Block)>) -> String {
+        rows(&transcript(blocks))
+            .iter()
+            .map(|row| match row.kind {
+                RowKind::Block => 'b',
+                RowKind::Run(_) => 'T',
+                RowKind::InRun(_) => 'r',
+            })
+            .collect()
+    }
+
+    #[test]
+    fn folds_remarks_between_tools_only() {
+        let say = |words: &str| (Role::Assistant, text(words));
+        let call = || (Role::Assistant, tool("Bash", false));
+        let think = || (Role::Assistant, Block::Reasoning(None));
+        let long = "word ".repeat(100);
+        assert_eq!(shape(vec![call(), say("Next."), call()]), "Trrr");
+        assert_eq!(
+            shape(vec![
+                say("First."),
+                call(),
+                say("Next."),
+                think(),
+                call(),
+                say("Done.")
+            ]),
+            "bTrrrrb",
+            "the first and the last text of the turn stay"
+        );
+        assert_eq!(shape(vec![call(), say(&long), call()]), "bbb");
+        assert_eq!(shape(vec![call(), say("One.\n\nTwo."), call()]), "bbb");
+        assert_eq!(
+            shape(vec![call(), say("Next."), say(&long), call()]),
+            "bbbb",
+            "a long text ends the run"
+        );
+        assert_eq!(
+            shape(vec![
+                call(),
+                say("Done."),
+                (Role::User, text("Go on")),
+                call()
+            ]),
+            "bbbb",
+            "a turn ends the run"
+        );
+        assert_eq!(shape(vec![think(), say("Hm."), think()]), "bbb");
+    }
+
+    #[test]
+    fn run_title_counts_remarks_and_caps_the_tool_names() {
+        let names = ["Bash", "Read", "Edit", "Grep", "Glob", "Write", "Bash"];
+        let mut blocks: Vec<_> = names.iter().map(|name| tool(name, false)).collect();
+        blocks.insert(1, text("Next."));
+        assert_eq!(
+            run(blocks.iter()).text,
+            "7 tool calls: Bash ×2, Read, Edit, Grep, 2 more · 1 remark"
         );
     }
 

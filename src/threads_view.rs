@@ -1366,7 +1366,7 @@ mod tests {
                 seq,
                 timestamp: 0,
                 role: Role::Assistant,
-                blocks: vec![Block::Text("Reply".into()), call(), call()],
+                blocks: vec![Block::Text("Reply.\n\nMore.".into()), call(), call()],
             })
             .collect();
         // Each message has four rows: the reply, the run's title and its two calls.

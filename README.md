@@ -21,7 +21,7 @@ Aguin opens the atuin databases read-only. It does not change your history, and 
 ## Features
 
 - **Shell history tab:** search by command text, filter by directory, host and exit status, and see the details of the selected command.
-- **Agent threads tab:** list the threads, show or hide subagent threads, read a transcript with Markdown and diffs, find text in one thread, or search all threads. Tool calls and thinking between two replies fold into one line, and one click expands or collapses all of them.
+- **Agent threads tab:** list the threads, show or hide subagent threads, read a transcript with Markdown and diffs, find text in one thread, or search all threads. Tool calls, thinking and short remarks between two replies fold into one line, and one click expands or collapses all of them.
 - **From a thread to the shell:** "Show in shell history" goes from a thread to the commands that ran just before it started. Back and Forward return to the threads and filters you came from.
 - Native menus and keyboard shortcuts on macOS (Cmd+1 and Cmd+2 for the tabs, Cmd+F to find, Cmd+Shift+F to search all threads, Cmd+G and Cmd+Shift+G for the next and previous match, Cmd+[ and Cmd+] for Back and Forward). Escape clears a search field.
 - Light and dark mode follow the system.
