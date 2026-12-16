@@ -32,6 +32,11 @@ pub fn install(ctx: &egui::Context) {
         style
             .text_styles
             .insert(TextStyle::Monospace, FontId::monospace(12.0));
+        // Our copy of egui_commonmark's backend draws bold text in this style's family.
+        style.text_styles.insert(
+            TextStyle::Name("strong".into()),
+            FontId::new(13.0, look::bold_family()),
+        );
     });
 }
 

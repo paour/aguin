@@ -28,3 +28,7 @@ tempfile = "3.27.0"
 muda = "0.21.2"
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFString"] }
 objc2-core-text = { version = "0.3.2", default-features = false, features = ["std", "CTFont"] }
+
+# Adds real bold text to egui_commonmark. See vendor/egui_commonmark_backend/README.md.
+[patch.crates-io]
+egui_commonmark_backend = { path = "vendor/egui_commonmark_backend" }
