@@ -33,7 +33,7 @@ The shell history, with commands from three machines and the details of a failed
 
 ![The shell history tab](docs/screenshots/history.png)
 
-An agent thread, with its tool calls, a failed test run and the summary in Markdown:
+An agent thread, with its tool calls folded into one line and the summary in Markdown:
 
 ![The agent threads tab](docs/screenshots/threads.png)
 
