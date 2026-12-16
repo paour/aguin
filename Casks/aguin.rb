@@ -1,6 +1,6 @@
 cask "aguin" do
-  version "0.1.2"
-  sha256 "aed4549d25d319699bb9b6f001234fce8ef1af94e92536a08453e954ee41ad3b"
+  version "0.1.3"
+  sha256 "cffa641a39218fa60c363c04e4d376bbcbadb3fd079b156662a39b50c9ba49fa"
 
   url "https://github.com/paour/aguin/releases/download/v#{version}/Aguin-#{version}-macos-universal.zip"
   name "Aguin"
