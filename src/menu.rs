@@ -8,6 +8,8 @@ pub enum Command {
     ShowHistory,
     ShowThreads,
     ToggleSubagents,
+    Back,
+    Forward,
     Find,
     SearchAll,
     FindNext,
@@ -22,10 +24,12 @@ pub enum Command {
 }
 
 impl Command {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 16] = [
         Self::ShowHistory,
         Self::ShowThreads,
         Self::ToggleSubagents,
+        Self::Back,
+        Self::Forward,
         Self::Find,
         Self::SearchAll,
         Self::FindNext,
@@ -76,6 +80,16 @@ impl MenuBar {
         self.commands.try_iter().collect()
     }
 
+    pub fn set_steps(&self, back: bool, forward: bool) {
+        #[cfg(target_os = "macos")]
+        if let Some(native) = &self.native {
+            native.back.set_enabled(back);
+            native.forward.set_enabled(forward);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (back, forward);
+    }
+
     pub fn set_subagents(&self, shown: bool) {
         #[cfg(target_os = "macos")]
         if let Some(native) = &self.native {
@@ -102,11 +116,48 @@ mod macos {
         /// The menu bar stays installed while this is kept.
         _menu: Menu,
         pub subagents: CheckMenuItem,
+        pub back: MenuItem,
+        pub forward: MenuItem,
     }
 
     fn item(command: Command, text: &str, shortcut: Option<&str>) -> MenuItem {
         let accelerator = shortcut.and_then(|keys| keys.parse::<Accelerator>().ok());
         MenuItem::with_id(command.id(), text, true, accelerator)
+    }
+
+    fn edit_menu() -> muda::Result<Submenu> {
+        let separator = PredefinedMenuItem::separator;
+        let find = Submenu::with_items(
+            "Find",
+            true,
+            &[
+                &item(Command::Find, "Find…", Some("Cmd+F")),
+                &item(
+                    Command::SearchAll,
+                    "Search All Threads…",
+                    Some("Cmd+Shift+F"),
+                ),
+                &item(Command::FindNext, "Find Next", Some("Cmd+G")),
+                &item(Command::FindPrevious, "Find Previous", Some("Cmd+Shift+G")),
+            ],
+        )?;
+        // egui draws its own text fields, so AppKit's copy: and paste: actions would reach
+        // no responder: these items send commands that the app passes to egui.
+        Submenu::with_items(
+            "Edit",
+            true,
+            &[
+                &item(Command::Undo, "Undo", Some("Cmd+Z")),
+                &item(Command::Redo, "Redo", Some("Cmd+Shift+Z")),
+                &separator(),
+                &item(Command::Cut, "Cut", Some("Cmd+X")),
+                &item(Command::Copy, "Copy", Some("Cmd+C")),
+                &item(Command::Paste, "Paste", Some("Cmd+V")),
+                &item(Command::SelectAll, "Select All", Some("Cmd+A")),
+                &separator(),
+                &find,
+            ],
+        )
     }
 
     impl Native {
@@ -143,37 +194,7 @@ mod macos {
                     &PredefinedMenuItem::quit(Some("Quit Aguin")),
                 ],
             )?;
-            let find = Submenu::with_items(
-                "Find",
-                true,
-                &[
-                    &item(Command::Find, "Find…", Some("Cmd+F")),
-                    &item(
-                        Command::SearchAll,
-                        "Search All Threads…",
-                        Some("Cmd+Shift+F"),
-                    ),
-                    &item(Command::FindNext, "Find Next", Some("Cmd+G")),
-                    &item(Command::FindPrevious, "Find Previous", Some("Cmd+Shift+G")),
-                ],
-            )?;
-            // egui draws its own text fields, so AppKit's copy: and paste: actions would reach
-            // no responder: these items send commands that the app passes to egui.
-            let edit = Submenu::with_items(
-                "Edit",
-                true,
-                &[
-                    &item(Command::Undo, "Undo", Some("Cmd+Z")),
-                    &item(Command::Redo, "Redo", Some("Cmd+Shift+Z")),
-                    &separator(),
-                    &item(Command::Cut, "Cut", Some("Cmd+X")),
-                    &item(Command::Copy, "Copy", Some("Cmd+C")),
-                    &item(Command::Paste, "Paste", Some("Cmd+V")),
-                    &item(Command::SelectAll, "Select All", Some("Cmd+A")),
-                    &separator(),
-                    &find,
-                ],
-            )?;
+            let edit = edit_menu()?;
             let subagents = CheckMenuItem::with_id(
                 Command::ToggleSubagents.id(),
                 "Show Subagents",
@@ -181,12 +202,17 @@ mod macos {
                 false,
                 None,
             );
+            let back = item(Command::Back, "Back", Some("Cmd+["));
+            let forward = item(Command::Forward, "Forward", Some("Cmd+]"));
             let view = Submenu::with_items(
                 "View",
                 true,
                 &[
                     &item(Command::ShowHistory, "Shell History", Some("Cmd+1")),
                     &item(Command::ShowThreads, "Agent Threads", Some("Cmd+2")),
+                    &separator(),
+                    &back,
+                    &forward,
                     &separator(),
                     &subagents,
                 ],
@@ -214,6 +240,8 @@ mod macos {
             Ok(Self {
                 _menu: menu,
                 subagents,
+                back,
+                forward,
             })
         }
     }
@@ -229,5 +257,14 @@ mod tests {
             assert_eq!(Command::from_id(&command.id()), Some(command));
         }
         assert_eq!(Command::from_id("unknown"), None);
+    }
+
+    /// An invalid shortcut would only leave the menu item without one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bracket_shortcuts_are_valid() {
+        use muda::accelerator::Accelerator;
+        assert!("Cmd+[".parse::<Accelerator>().is_ok());
+        assert!("Cmd+]".parse::<Accelerator>().is_ok());
     }
 }

@@ -260,6 +260,7 @@ mod tests {
     fn transcript() -> Vec<Message> {
         let call = ToolCall {
             id: "t1".into(),
+            name: "Bash".into(),
             title: "Bash  cargo build".into(),
             input: "command: cargo build".into(),
             output: Some(ToolOutput {

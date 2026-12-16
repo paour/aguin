@@ -13,9 +13,10 @@ use crate::format::{self, group_digits, tilde};
 use crate::history_db::{self, Entry, Update};
 use crate::history_filter::{ExitFilter, Filter};
 use crate::theme;
+use crate::widgets;
 
 /// What the history tab restores at the next start.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HistorySettings {
     pub filter: Filter,
@@ -101,8 +102,28 @@ impl HistoryView {
         self.focus_search = true;
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
+    /// Goes back to a filter and selection that `settings` returned.
+    pub fn restore(&mut self, settings: HistorySettings) {
+        self.filter = settings.filter;
+        self.selected = settings
+            .selected
+            .as_ref()
+            .and_then(|id| self.entries.iter().position(|entry| entry.id == *id));
+        self.restore_selection = settings.selected.filter(|_| !self.loaded);
+        self.scroll_to_selected = Some(ScrollTo::Center);
+    }
+
+    /// Selects the command that led into a thread, with every command around it in view.
+    pub fn show_moment(&mut self, millis: i64, cwd: Option<&str>) {
+        self.filter = Filter::default();
+        self.selected = history_db::last_before(&self.entries, millis, cwd);
+        self.scroll_to_selected = Some(ScrollTo::Center);
+    }
+
+    /// Returns whether a button replaced the filters.
+    pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
         self.handle_keys(ui.ctx());
+        let mut jumped = false;
         egui::Panel::top("history_filters").show(ui, |ui| {
             ui.add_space(4.0);
             self.filter_bar(ui);
@@ -119,7 +140,7 @@ impl HistoryView {
             .min_size(240.0)
             .show(ui, |ui| {
                 ui.add_space(6.0);
-                self.details(ui);
+                jumped = self.details(ui);
             });
         egui::CentralPanel::default().show(ui, |ui| {
             if !self.loaded {
@@ -130,6 +151,7 @@ impl HistoryView {
                 self.table(ui);
             }
         });
+        jumped
     }
 
     fn replace_entries(&mut self, entries: Vec<Entry>) {
@@ -190,11 +212,13 @@ impl HistoryView {
             if std::mem::take(&mut self.focus_search) {
                 search.request_focus();
             }
-            ui.add(
+            widgets::cleared_by_escape(ui, &search, &mut self.filter.query);
+            let directory = ui.add(
                 look::TextField::new(&mut self.filter.cwd)
                     .hint("Directory")
                     .width(220.0),
             );
+            widgets::cleared_by_escape(ui, &directory, &mut self.filter.cwd);
             ComboBox::from_id_salt("host")
                 .icon(look::combo_icon)
                 .selected_text(self.filter.host.as_deref().unwrap_or("All hosts"))
@@ -334,10 +358,11 @@ impl HistoryView {
         }
     }
 
-    fn details(&mut self, ui: &mut egui::Ui) {
+    /// Returns whether a button replaced the filters.
+    fn details(&mut self, ui: &mut egui::Ui) -> bool {
         let Some(entry) = self.selected.map(|index| &self.entries[index]) else {
             ui.weak("Select a command to see its details.");
-            return;
+            return false;
         };
         let mut next_filter = None;
 
@@ -425,10 +450,12 @@ impl HistoryView {
             }
         });
 
-        if let Some(filter) = next_filter {
-            self.filter = filter;
-            self.scroll_to_selected = Some(ScrollTo::Center);
-        }
+        let Some(filter) = next_filter else {
+            return false;
+        };
+        self.filter = filter;
+        self.scroll_to_selected = Some(ScrollTo::Center);
+        true
     }
 }
 

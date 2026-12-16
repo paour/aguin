@@ -126,6 +126,24 @@ fn run_loader(path: &Path, tx: &Sender<Update>, notify: impl Fn()) {
     }
 }
 
+/// How many commands back `last_before` looks for one in the thread's directory. Few enough
+/// that the moment itself stays in view around the selected command.
+const LEAD_COMMANDS: usize = 10;
+
+/// The index of the last command before `millis`, in entries sorted newest first. One of the
+/// last few commands wins when it ran in `cwd`, because the very last one can come from another
+/// terminal or machine. Before the first command of the history, it is that first command.
+pub fn last_before(entries: &[Entry], millis: i64, cwd: Option<&str>) -> Option<usize> {
+    let nanos = millis.saturating_mul(1_000_000);
+    let last = entries.partition_point(|entry| entry.timestamp > nanos);
+    entries[last..]
+        .iter()
+        .take(LEAD_COMMANDS)
+        .position(|entry| cwd == Some(entry.cwd.as_str()))
+        .map(|offset| last + offset)
+        .or_else(|| Some(last.min(entries.len().checked_sub(1)?)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,6 +168,33 @@ mod tests {
         let ids: Vec<_> = entries.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["b", "a"]);
         assert_eq!(entries[0].command_lower, "git status");
+    }
+
+    #[test]
+    fn finds_the_command_that_led_into_a_thread() {
+        let entry = |minute: i64, cwd: &str| Entry {
+            timestamp: minute * 60_000_000_000,
+            cwd: cwd.into(),
+            ..Entry::default()
+        };
+        // Commands at minutes 30 down to 1, in /b except for two.
+        let entries: Vec<_> = (1..=30)
+            .rev()
+            .map(|minute| match minute {
+                2 => entry(minute, "/far"),
+                15 => entry(minute, "/near"),
+                _ => entry(minute, "/b"),
+            })
+            .collect();
+        let find = |minute: i64, cwd| {
+            last_before(&entries, minute * 60_000 + 1, cwd)
+                .map(|index| entries[index].timestamp / 60_000_000_000)
+        };
+        assert_eq!(find(20, None), Some(20));
+        assert_eq!(find(20, Some("/near")), Some(15), "its directory wins");
+        assert_eq!(find(20, Some("/far")), Some(20), "but not from far above");
+        assert_eq!(find(0, None), Some(1), "the history starts later");
+        assert_eq!(last_before(&[], 5, None), None);
     }
 
     #[test]

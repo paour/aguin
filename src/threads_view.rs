@@ -1,11 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 
 use eframe::egui::{
-    self, Align, CollapsingHeader, Color32, FontId, Key, Label, Layout, Modifiers, RichText,
+    self, Align, CollapsingHeader, Color32, FontId, Key, Label, Layout, Modifiers, RichText, Sense,
     TextFormat, TextStyle, WidgetText,
-    collapsing_header::CollapsingState,
+    collapsing_header::paint_default_icon,
     text::{CCursor, LayoutJob},
 };
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
@@ -19,17 +19,20 @@ use crate::threads_db::{
     self, Block, Message, Request, Role, Thread, ToolCall, ToolOutput, Update,
 };
 use crate::threads_find::{ACTIVE_BG, Find, MATCH_BG, Marks, Part, markdown_id};
+use crate::threads_rows::{self, At, Fold, Folds, Row, RowKind, Run};
+use crate::widgets;
 
 /// Shorter queries match most of the database by prefix, so they only filter titles.
 const MIN_SEARCH_CHARS: usize = 3;
-/// A block's message seq and position, which keeps its folded state across reloads.
-type BlockId = (i64, usize);
-/// Space kept for a message that has not been laid out yet.
-const ESTIMATED_MESSAGE_HEIGHT: f32 = 60.0;
-/// Messages this far outside the viewport are laid out too, so that scrolling does not show gaps.
+/// Space kept for a row that has not been laid out yet.
+const ESTIMATED_ROW_HEIGHT: f32 = 60.0;
+/// Rows this far outside the viewport are laid out too, so that scrolling does not show gaps.
 const LAYOUT_MARGIN: f32 = 400.0;
 /// Frames during which the view keeps scrolling to a match, while the heights above it settle.
 const SCROLL_FRAMES: u8 = 4;
+/// The part of the transcript's width that the user's messages can take.
+const BUBBLE_WIDTH: f32 = 0.8;
+const BUBBLE_PADDING: i8 = 10;
 
 /// What the threads tab restores at the next start.
 #[derive(Default, Serialize, Deserialize)]
@@ -41,11 +44,35 @@ pub struct ThreadsSettings {
     pub selected: Option<String>,
 }
 
+/// What the user did in the tab that concerns the rest of the app.
+pub enum Outcome {
+    /// Opened another thread with a click.
+    Jumped,
+    /// Asked for the shell history at the moment a thread started.
+    ShowHistory { millis: i64, cwd: Option<String> },
+}
+
 struct Transcript {
     thread: i64,
     messages: Vec<Message>,
-    /// Heights measured when each message was last laid out, so that messages off screen are skipped.
-    heights: Vec<Option<f32>>,
+    rows: Vec<Row>,
+    /// The first row in view.
+    top: usize,
+    /// The row to keep at the top of the view in the next frame, after the heights changed.
+    anchor: Option<usize>,
+    /// Where the next pass scrolls to, once the anchor's place is known.
+    offset: Option<f32>,
+}
+
+impl Transcript {
+    /// Opens or closes every fold, and keeps the first row in view where it is.
+    fn fold_all(&mut self, folds: &mut Folds, open: bool) {
+        folds.set_all(open);
+        for row in &mut self.rows {
+            row.height = None;
+        }
+        self.anchor = Some(self.top);
+    }
 }
 
 /// The search that the find bar asks for.
@@ -129,6 +156,8 @@ pub struct ThreadsView {
     /// `Thread::id` of the open thread.
     selected: Option<i64>,
     transcript: Option<Transcript>,
+    /// The folds of each thread opened since the start, by `Thread::id`.
+    folds: HashMap<i64, Folds>,
     markdown: CommonMarkCache,
     find_bar: FindBar,
     scroll_list: bool,
@@ -163,6 +192,7 @@ impl ThreadsView {
             visible: Vec::new(),
             selected: None,
             transcript: None,
+            folds: HashMap::new(),
             markdown: CommonMarkCache::default(),
             find_bar: FindBar::default(),
             scroll_list: false,
@@ -206,22 +236,23 @@ impl ThreadsView {
                         self.threads.iter().find(|t| t.session_id == session_id)
                     });
                     if let Some(id) = restored.map(|thread| thread.id) {
-                        self.open(id);
-                        self.scroll_list = true;
-                        // A restored thread opens where it was left, not at its first match.
-                        self.find_bar.pending = Some(Pending::Refresh);
+                        self.reopen(id);
                     }
                 }
                 Update::Transcript { thread, messages } if self.selected == Some(thread) => {
-                    let mut heights = match self.transcript.take() {
-                        Some(old) if old.thread == thread => old.heights,
-                        _ => Vec::new(),
-                    };
-                    heights.resize(messages.len(), None);
+                    let mut rows = threads_rows::rows(&messages);
+                    if let Some(old) = &self.transcript
+                        && old.thread == thread
+                    {
+                        threads_rows::keep_heights(&mut rows, &old.rows);
+                    }
                     self.transcript = Some(Transcript {
                         thread,
                         messages,
-                        heights,
+                        rows,
+                        top: 0,
+                        anchor: None,
+                        offset: None,
                     });
                     self.find_bar.refresh();
                 }
@@ -264,8 +295,21 @@ impl ThreadsView {
         self.show_subagents
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
+    /// `Thread::id` of the open thread.
+    pub fn selected(&self) -> Option<i64> {
+        self.selected
+    }
+
+    /// Opens a thread where it was left, not at its first match.
+    pub fn reopen(&mut self, id: i64) {
+        self.open(id);
+        self.scroll_list = true;
+        self.find_bar.pending = Some(Pending::Refresh);
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<Outcome> {
         self.handle_keys(ui.ctx());
+        let mut outcome = None;
         egui::Panel::bottom("threads_status").show(ui, |ui| self.status_bar(ui));
         egui::Panel::left("threads_list")
             .resizable(true)
@@ -275,9 +319,12 @@ impl ThreadsView {
                 ui.add_space(6.0);
                 self.list_header(ui);
                 ui.add_space(4.0);
-                self.list(ui);
+                outcome = self.list(ui);
             });
-        egui::CentralPanel::default().show(ui, |ui| self.transcript_ui(ui));
+        egui::CentralPanel::default()
+            .show(ui, |ui| self.transcript_ui(ui))
+            .inner
+            .or(outcome)
     }
 
     /// Opens a thread, and finds the thread list's query in it when there is one.
@@ -346,7 +393,7 @@ impl ThreadsView {
         if std::mem::take(&mut self.focus_search) {
             search.request_focus();
         }
-        if search.changed() {
+        if widgets::cleared_by_escape(ui, &search, &mut self.query) || search.changed() {
             self.dirty = true;
             self.search_messages();
             self.find_bar.set_query(&self.query);
@@ -377,7 +424,7 @@ impl ThreadsView {
         });
     }
 
-    fn list(&mut self, ui: &mut egui::Ui) {
+    fn list(&mut self, ui: &mut egui::Ui) -> Option<Outcome> {
         // Selectable labels would take the clicks that select a row.
         ui.style_mut().interaction.selectable_labels = false;
         let row_height =
@@ -412,9 +459,9 @@ impl ThreadsView {
                 }
             });
         });
-        if let Some(id) = clicked {
-            self.open(id);
-        }
+        let id = clicked.filter(|&id| self.selected != Some(id))?;
+        self.open(id);
+        Some(Outcome::Jumped)
     }
 
     fn subtitle(&self, thread: &Thread) -> String {
@@ -444,7 +491,7 @@ impl ThreadsView {
         });
     }
 
-    fn transcript_ui(&mut self, ui: &mut egui::Ui) {
+    fn transcript_ui(&mut self, ui: &mut egui::Ui) -> Option<Outcome> {
         let Some(id) = self.selected else {
             let hint = if self.loaded {
                 "Select a thread to read it."
@@ -452,26 +499,28 @@ impl ThreadsView {
                 "Loading threads…"
             };
             ui.centered_and_justified(|ui| ui.weak(hint));
-            return;
+            return None;
         };
         let Some(thread) = self.threads.iter().find(|t| t.id == id) else {
             ui.centered_and_justified(|ui| ui.weak("This thread is no longer in the database."));
-            return;
+            return None;
         };
-        let mut open = None;
-        thread_header(
+        let action = thread_header(
             ui,
             &self.threads,
             thread,
             self.home.as_deref(),
             self.local_host.as_deref(),
-            &mut open,
         );
         ui.add_space(4.0);
         find_bar_ui(ui, &mut self.find_bar);
         ui.separator();
         match &mut self.transcript {
             Some(transcript) if transcript.thread == id => {
+                let folds = self.folds.entry(id).or_default();
+                if let Some(HeaderAction::FoldAll { open }) = action {
+                    transcript.fold_all(folds, open);
+                }
                 if self
                     .find_bar
                     .update(&transcript.messages, &mut self.markdown)
@@ -483,10 +532,11 @@ impl ThreadsView {
                 let mut draw = Draw {
                     markdown: &mut self.markdown,
                     find: &self.find_bar.find,
+                    folds,
                     agent: &agent,
                     scroll,
                 };
-                messages_ui(ui, transcript, &mut draw);
+                rows_ui(ui, transcript, &mut draw);
                 if scroll {
                     self.find_bar.scroll_frames -= 1;
                     ui.ctx().request_repaint();
@@ -499,8 +549,17 @@ impl ThreadsView {
                 });
             }
         }
-        if let Some(id) = open {
-            self.open(id);
+        match action? {
+            HeaderAction::Open(id) => {
+                self.open(id);
+                self.scroll_list = true;
+                Some(Outcome::Jumped)
+            }
+            HeaderAction::ShowHistory => Some(Outcome::ShowHistory {
+                millis: thread.started_at,
+                cwd: thread.cwd.clone(),
+            }),
+            HeaderAction::FoldAll { .. } => None,
         }
     }
 }
@@ -527,14 +586,20 @@ fn filter_threads(
         .collect()
 }
 
+/// What a click in the thread header asks for.
+enum HeaderAction {
+    Open(i64),
+    ShowHistory,
+    FoldAll { open: bool },
+}
+
 fn thread_header(
     ui: &mut egui::Ui,
     threads: &[Thread],
     thread: &Thread,
     home: Option<&str>,
     local_host: Option<&str>,
-    open: &mut Option<i64>,
-) {
+) -> Option<HeaderAction> {
     ui.add_space(6.0);
     ui.add(Label::new(RichText::new(thread.display_title()).heading()).wrap());
     ui.add_space(4.0);
@@ -590,6 +655,12 @@ fn thread_header(
             field("Session", thread.session_id.clone());
         });
     ui.add_space(4.0);
+    header_actions(ui, threads, thread)
+}
+
+/// The header's buttons and the links to the threads that this one started.
+fn header_actions(ui: &mut egui::Ui, threads: &[Thread], thread: &Thread) -> Option<HeaderAction> {
+    let mut action = None;
     ui.horizontal_wrapped(|ui| {
         let command = thread.resume_command();
         if ui
@@ -602,6 +673,13 @@ fn thread_header(
         if ui.add(look::Button::new("Copy session id")).clicked() {
             ui.ctx().copy_text(thread.session_id.clone());
         }
+        if ui
+            .add(look::Button::new("Show in shell history"))
+            .on_hover_text("Go to the commands that ran just before this thread started")
+            .clicked()
+        {
+            action = Some(HeaderAction::ShowHistory);
+        }
         let parent = thread
             .parent_session_id
             .as_deref()
@@ -609,7 +687,12 @@ fn thread_header(
         if let Some(parent) = parent
             && ui.add(look::Button::new("Open parent thread")).clicked()
         {
-            *open = Some(parent.id);
+            action = Some(HeaderAction::Open(parent.id));
+        }
+        for (label, open) in [("Expand tool use", true), ("Collapse tool use", false)] {
+            if ui.add(look::Button::new(label)).clicked() {
+                action = Some(HeaderAction::FoldAll { open });
+            }
         }
     });
     let children: Vec<&Thread> = threads
@@ -622,11 +705,12 @@ fn thread_header(
             .show(ui, |ui| {
                 for child in children {
                     if ui.link(format::first_line(child.display_title())).clicked() {
-                        *open = Some(child.id);
+                        action = Some(HeaderAction::Open(child.id));
                     }
                 }
             });
     }
+    action
 }
 
 fn find_bar_ui(ui: &mut egui::Ui, bar: &mut FindBar) {
@@ -641,7 +725,7 @@ fn find_bar_ui(ui: &mut egui::Ui, bar: &mut FindBar) {
         if std::mem::take(&mut bar.focus) {
             field.request_focus();
         }
-        if field.changed() {
+        if widgets::cleared_by_escape(ui, &field, &mut bar.find.query) || field.changed() {
             bar.pending = Some(Pending::Jump);
         }
         // A single-line field gives up the focus on Enter, so it is taken back to keep typing.
@@ -668,24 +752,11 @@ fn find_bar_ui(ui: &mut egui::Ui, bar: &mut FindBar) {
     });
 }
 
-/// Where a block is: its message's index in the transcript and seq, and its index in the message.
-#[derive(Clone, Copy)]
-struct At {
-    message: usize,
-    seq: i64,
-    block: usize,
-}
-
-impl At {
-    fn id(self) -> BlockId {
-        (self.seq, self.block)
-    }
-}
-
 /// What drawing the transcript needs besides the messages.
 struct Draw<'a> {
     markdown: &'a mut CommonMarkCache,
     find: &'a Find,
+    folds: &'a mut Folds,
     agent: &'a str,
     /// Set while the view moves to the current match.
     scroll: bool,
@@ -703,88 +774,184 @@ impl<'a> Draw<'a> {
             })
     }
 
-    /// Unfolds a block while the view moves to a match in its body.
-    fn opens(&self, at: At) -> bool {
-        self.scroll
+    /// Draws the title row of a fold, and returns whether the fold is open. A fold opens while
+    /// the view moves to a match in its body.
+    fn fold(
+        &mut self,
+        ui: &mut egui::Ui,
+        at: At,
+        title: impl Into<WidgetText>,
+        scroll_title: bool,
+    ) -> bool {
+        let fold = Fold::Block(at.id());
+        let match_in_body = self.scroll
             && self.find.current().is_some_and(|hit| {
                 (hit.message, hit.block) == (at.message, at.block) && hit.part != Part::Title
-            })
+            });
+        if match_in_body {
+            self.folds.set(fold, true);
+        }
+        fold_title(ui, self.folds, fold, title, scroll_title)
     }
 }
 
-fn messages_ui(ui: &mut egui::Ui, transcript: &mut Transcript, draw: &mut Draw) {
-    // The message being moved to is laid out even off screen, so that its match can be scrolled to.
-    let target = draw
-        .find
-        .current()
-        .filter(|_| draw.scroll)
-        .map(|hit| hit.message);
-    egui::ScrollArea::vertical()
-        .id_salt(("transcript", transcript.thread))
-        .auto_shrink(false)
-        .show_viewport(ui, |ui, viewport| {
-            let origin = ui.cursor().top();
-            let wanted = viewport.expand2(egui::vec2(0.0, LAYOUT_MARGIN));
-            for (index, message) in transcript.messages.iter().enumerate() {
-                let top = ui.cursor().top() - origin;
-                let height = transcript.heights[index];
-                let above = height.is_some_and(|height| top + height < wanted.top());
-                if (above || top > wanted.bottom()) && target != Some(index) {
-                    ui.add_space(height.unwrap_or(ESTIMATED_MESSAGE_HEIGHT));
-                    continue;
-                }
-                // Consecutive messages from one speaker read as one turn, under one header.
-                let header = index == 0 || transcript.messages[index - 1].role != message.role;
-                message_ui(ui, index, message, draw, header);
-                transcript.heights[index] = Some(ui.cursor().top() - origin - top);
+fn rows_ui(ui: &mut egui::Ui, transcript: &mut Transcript, draw: &mut Draw) {
+    let Transcript {
+        thread,
+        messages,
+        rows,
+        top: top_row,
+        anchor,
+        offset,
+    } = transcript;
+    // The row being moved to is laid out even off screen, so that its match can be scrolled to.
+    let target = draw.find.current().filter(|_| draw.scroll).and_then(|hit| {
+        rows.iter().position(|row| {
+            (row.at.message, row.at.block) == (hit.message, hit.block)
+                && !matches!(row.kind, RowKind::Run(_))
+        })
+    });
+    if let Some(RowKind::InRun(run)) = target.map(|index| &rows[index].kind) {
+        draw.folds.set(Fold::Run(*run), true);
+    }
+    // A row that is now folded away leaves its place to the title of its run.
+    let anchor = anchor.take().and_then(|anchor| {
+        let mut above = rows[..=anchor.min(rows.len().checked_sub(1)?)].iter();
+        above.rposition(|row| !row.is_hidden(draw.folds))
+    });
+    let mut anchor_top = None;
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt(("transcript", *thread))
+        .auto_shrink(false);
+    if let Some(offset) = offset.take() {
+        area = area.vertical_scroll_offset(offset);
+    }
+    area.show_viewport(ui, |ui, viewport| {
+        // The scroll bar floats over the content, so the rows leave it some room.
+        let scroll_bar = ui.spacing().scroll.bar_width + 4.0;
+        ui.set_max_width(ui.available_width() - scroll_bar);
+        let origin = ui.cursor().top();
+        let wanted = viewport.expand2(egui::vec2(0.0, LAYOUT_MARGIN));
+        let mut first_in_view = None;
+        for (index, row) in rows.iter_mut().enumerate() {
+            if row.is_hidden(draw.folds) {
+                continue;
             }
-        });
+            let top = ui.cursor().top() - origin;
+            let above = row.height.is_some_and(|height| top + height < wanted.top());
+            // The anchor's place is only right when every row above it has its real height.
+            let below = top > wanted.bottom() && anchor.is_none_or(|anchor| index > anchor);
+            if (above || below) && target != Some(index) {
+                ui.add_space(row.height.unwrap_or(ESTIMATED_ROW_HEIGHT));
+                continue;
+            }
+            row_ui(ui, row, &messages[row.at.message], draw);
+            let bottom = ui.cursor().top() - origin;
+            row.height = Some(bottom - top);
+            if bottom > viewport.top() {
+                first_in_view.get_or_insert(index);
+            }
+            if anchor == Some(index) {
+                anchor_top = Some(top);
+            }
+        }
+        *top_row = first_in_view.unwrap_or(0);
+    });
+    if anchor_top.is_some() {
+        *offset = anchor_top;
+        // Draws the frame again, now from the anchor.
+        ui.ctx()
+            .request_discard("the transcript stays at the same row");
+    }
 }
 
-fn message_ui(ui: &mut egui::Ui, index: usize, message: &Message, draw: &mut Draw, header: bool) {
-    if header {
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            let name = match &message.role {
-                Role::User => RichText::new("You").color(ui.visuals().hyperlink_color),
-                Role::Assistant => RichText::new(draw.agent),
-                Role::Tool => RichText::new("Tool"),
-                Role::System => RichText::new("System"),
-                Role::Other(name) => RichText::new(name),
-            };
-            ui.label(name.family(look::bold_family()));
-            ui.weak(format::time_from_millis(
-                message.timestamp,
-                "%Y-%m-%d %H:%M:%S",
-            ));
-        });
+fn row_ui(ui: &mut egui::Ui, row: &Row, message: &Message, draw: &mut Draw) {
+    if row.speaker {
+        speaker_ui(ui, message, draw.agent);
     }
-    for (block_index, block) in message.blocks.iter().enumerate() {
-        let at = At {
-            message: index,
-            seq: message.seq,
-            block: block_index,
-        };
-        block_ui(ui, draw, at, block, message.role == Role::User);
+    let block = &message.blocks[row.at.block];
+    let from_user = message.role == Role::User;
+    match &row.kind {
+        RowKind::Run(run) => {
+            let title = run_title(ui, run);
+            fold_title(ui, draw.folds, Fold::Run(row.at.id()), title, false);
+        }
+        RowKind::InRun(_) => {
+            ui.indent(("run", row.at.id()), |ui| {
+                block_ui(ui, draw, row.at, block, from_user);
+            });
+        }
+        RowKind::Block => block_ui(ui, draw, row.at, block, from_user),
     }
+}
+
+/// Who speaks and when, on the side where their text is.
+fn speaker_ui(ui: &mut egui::Ui, message: &Message, agent: &str) {
+    ui.add_space(10.0);
+    let (name, layout) = match &message.role {
+        Role::User => ("You", Layout::right_to_left(Align::Center)),
+        Role::Assistant | Role::Tool => (agent, Layout::left_to_right(Align::Center)),
+        Role::System => ("System", Layout::left_to_right(Align::Center)),
+        Role::Other(name) => (name.as_str(), Layout::left_to_right(Align::Center)),
+    };
+    let size = egui::vec2(ui.available_width(), ui.text_style_height(&TextStyle::Body));
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        ui.label(theme::semibold(name));
+        ui.weak(format::time_from_millis(
+            message.timestamp,
+            "%Y-%m-%d %H:%M:%S",
+        ));
+    });
+}
+
+fn run_title(ui: &egui::Ui, run: &Run) -> LayoutJob {
+    let font = TextStyle::Body.resolve(ui.style());
+    let mut job = LayoutJob::default();
+    let format = TextFormat::simple(font.clone(), ui.visuals().weak_text_color());
+    job.append(&run.text, 0.0, format);
+    if run.failed > 0 {
+        let format = TextFormat::simple(font, ui.visuals().error_fg_color);
+        job.append(&format!(" · {} failed", run.failed), 0.0, format);
+    }
+    job
+}
+
+/// The title row of a fold, which a click opens or closes. Returns whether it is open.
+/// Cuts the title to the panel width: a wider title would widen the transcript and stop its text from wrapping.
+fn fold_title(
+    ui: &mut egui::Ui,
+    folds: &mut Folds,
+    fold: Fold,
+    title: impl Into<WidgetText>,
+    scroll_title: bool,
+) -> bool {
+    let open = folds.is_open(fold);
+    let clicked = ui
+        .horizontal(|ui| {
+            let size = egui::vec2(ui.spacing().indent, ui.spacing().icon_width);
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let (rect, arrow) = ui.allocate_exact_size(size, Sense::click());
+            let (icon, _) = ui.spacing().icon_rectangles(rect);
+            let icon = icon.translate(rect.center() - icon.center());
+            let openness = if open { 1.0 } else { 0.0 };
+            paint_default_icon(ui, openness, &arrow.clone().with_new_rect(icon));
+            let title = ui.add(Label::new(title).truncate().sense(Sense::click()));
+            if scroll_title {
+                title.scroll_to_me(Some(Align::Center));
+            }
+            arrow.clicked() || title.clicked()
+        })
+        .inner;
+    if clicked {
+        folds.set(fold, !open);
+    }
+    folds.is_open(fold)
 }
 
 fn block_ui(ui: &mut egui::Ui, draw: &mut Draw, at: At, block: &Block, from_user: bool) {
     let body = TextStyle::Body.resolve(ui.style());
     match block {
-        Block::Text(text) if from_user => {
-            egui::Frame::new()
-                .fill(ui.visuals().faint_bg_color)
-                .corner_radius(6)
-                .inner_margin(8)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let color = ui.visuals().text_color();
-                    let marks = draw.marks(at, Part::Text);
-                    let scroll = draw.scrolls_to(at, Part::Text);
-                    marked_label(ui, text, &body, color, marks.as_ref(), scroll);
-                });
-        }
+        Block::Text(text) if from_user => bubble(ui, draw, at, text),
         Block::Text(text) => markdown_ui(ui, draw, at, text),
         Block::Reasoning(tokens) => {
             let text = match tokens {
@@ -801,23 +968,15 @@ fn block_ui(ui: &mut egui::Ui, draw: &mut Draw, at: At, block: &Block, from_user
                 "File changes"
             };
             let title = failure_color(ui, RichText::new(title), output.error);
-            foldable(ui, at.id(), title, draw.opens(at), false, |ui| {
-                output_ui(ui, draw, at, output);
-            });
+            if draw.fold(ui, at, title, false) {
+                ui.indent(at.id(), |ui| output_ui(ui, draw, at, output));
+            }
         }
         Block::Summary(text) => {
             let title = format!("Summary: {}", format::first_line(text));
-            let open = draw.opens(at);
-            foldable(
-                ui,
-                at.id(),
-                RichText::new(title).italics(),
-                open,
-                false,
-                |ui| {
-                    markdown_ui(ui, draw, at, text);
-                },
-            );
+            if draw.fold(ui, at, RichText::new(title).italics(), false) {
+                ui.indent(at.id(), |ui| markdown_ui(ui, draw, at, text));
+            }
         }
         Block::Error(text) => {
             let color = ui.visuals().error_fg_color;
@@ -826,20 +985,45 @@ fn block_ui(ui: &mut egui::Ui, draw: &mut Draw, at: At, block: &Block, from_user
             marked_label(ui, text, &body, color, marks.as_ref(), scroll);
         }
         Block::Other(json) => {
-            let open = draw.opens(at);
-            foldable(
-                ui,
-                at.id(),
-                RichText::new("Unknown block"),
-                open,
-                false,
-                |ui| {
+            if draw.fold(ui, at, "Unknown block", false) {
+                ui.indent(at.id(), |ui| {
                     let marks = draw.marks(at, Part::Text);
                     code(ui, json, marks.as_ref(), draw.scrolls_to(at, Part::Text));
-                },
-            );
+                });
+            }
         }
     }
+}
+
+/// The user's text on a light grey background at the right, only as wide as its longest line.
+fn bubble(ui: &mut egui::Ui, draw: &Draw, at: At, text: &str) {
+    let font = TextStyle::Body.resolve(ui.style());
+    let color = ui.visuals().text_color();
+    let marks = draw.marks(at, Part::Text);
+    let scroll = draw.scrolls_to(at, Part::Text);
+    let padding = 2.0 * f32::from(BUBBLE_PADDING);
+    let mut job = LayoutJob::simple(
+        text.to_owned(),
+        font.clone(),
+        color,
+        ui.available_width() * BUBBLE_WIDTH - padding,
+    );
+    job.wrap.break_anywhere = false;
+    let width = ui.fonts_mut(|fonts| fonts.layout_job(job)).size().x.ceil();
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(ui.available_width() - width - padding);
+        egui::Frame::new()
+            .fill(ui.visuals().text_color().gamma_multiply(0.08))
+            .corner_radius(10)
+            .inner_margin(BUBBLE_PADDING)
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    marked_label(ui, text, &font, color, marks.as_ref(), scroll);
+                });
+            });
+    });
 }
 
 /// `egui_commonmark` numbers tables from 0 under the parent's id, so without a scope of its own
@@ -876,9 +1060,11 @@ fn tool_ui(ui: &mut egui::Ui, draw: &mut Draw, at: At, call: &ToolCall) {
         }
         None => RichText::new(&call.title).monospace().color(color).into(),
     };
-    let open = draw.opens(at);
     let scroll_title = draw.scrolls_to(at, Part::Title);
-    foldable(ui, at.id(), title, open, scroll_title, |ui| {
+    if !draw.fold(ui, at, title, scroll_title) {
+        return;
+    }
+    ui.indent(at.id(), |ui| {
         if !call.input.is_empty() {
             let marks = draw.marks(at, Part::Input);
             code(
@@ -895,34 +1081,6 @@ fn tool_ui(ui: &mut egui::Ui, draw: &mut Draw, at: At, call: &ToolCall) {
             }
         }
     });
-}
-
-/// Cuts the title to the panel width: a wider title would widen the transcript and stop its text from wrapping.
-fn foldable(
-    ui: &mut egui::Ui,
-    id: BlockId,
-    title: impl Into<WidgetText>,
-    open: bool,
-    scroll_title: bool,
-    add_body: impl FnOnce(&mut egui::Ui),
-) {
-    let id = ui.make_persistent_id(id);
-    let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
-    if open {
-        state.set_open(true);
-    }
-    let mut clicked = false;
-    let mut header = state.show_header(ui, |ui| {
-        let title = ui.add(Label::new(title).truncate().sense(egui::Sense::click()));
-        if scroll_title {
-            title.scroll_to_me(Some(Align::Center));
-        }
-        clicked = title.clicked();
-    });
-    if clicked {
-        header.toggle();
-    }
-    header.body(add_body);
 }
 
 fn failure_color(ui: &egui::Ui, text: RichText, failed: bool) -> RichText {
@@ -1169,5 +1327,71 @@ mod tests {
                 ("\n", "plain"),
             ]
         );
+    }
+
+    /// Draws the transcript once in a small window.
+    fn show(ctx: &egui::Context, transcript: &mut Transcript, folds: &mut Folds) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(600.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let mut draw = Draw {
+            markdown: &mut CommonMarkCache::default(),
+            find: &Find::default(),
+            folds,
+            agent: "Agent",
+            scroll: false,
+        };
+        let mut output = ctx.run_ui(input, |ui| rows_ui(ui, transcript, &mut draw));
+        // epaint panics when texture changes are dropped without being handled.
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn folding_everything_keeps_the_place() {
+        let call = || {
+            Block::Tool(ToolCall {
+                id: String::new(),
+                name: "Bash".into(),
+                title: "Bash  ls".into(),
+                input: "command: ls\n".repeat(10),
+                output: None,
+            })
+        };
+        let messages: Vec<_> = (0..40)
+            .map(|seq| Message {
+                seq,
+                timestamp: 0,
+                role: Role::Assistant,
+                blocks: vec![Block::Text("Reply".into()), call(), call()],
+            })
+            .collect();
+        // Each message has four rows: the reply, the run's title and its two calls.
+        let mut transcript = Transcript {
+            thread: 1,
+            rows: threads_rows::rows(&messages),
+            messages,
+            top: 0,
+            anchor: Some(80),
+            offset: None,
+        };
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut folds = Folds::default();
+        show(&ctx, &mut transcript, &mut folds);
+        assert_eq!(transcript.top, 80);
+
+        transcript.fold_all(&mut folds, true);
+        show(&ctx, &mut transcript, &mut folds);
+        assert_eq!(transcript.top, 80, "the reply stays while its calls open");
+
+        transcript.anchor = Some(83);
+        show(&ctx, &mut transcript, &mut folds);
+        transcript.fold_all(&mut folds, false);
+        show(&ctx, &mut transcript, &mut folds);
+        assert_eq!(transcript.top, 81, "a hidden call gives way to its run");
     }
 }

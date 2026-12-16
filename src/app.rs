@@ -7,10 +7,14 @@ use serde::{Deserialize, Serialize};
 use crate::history_view::{HistorySettings, HistoryView};
 use crate::menu::{Command, MenuBar};
 use crate::theme;
-use crate::threads_view::{ThreadsSettings, ThreadsView};
+use crate::threads_view::{Outcome, ThreadsSettings, ThreadsView};
+use crate::trail::Trail;
 
 /// The height of the macOS title bar, so that the tabs line up with the traffic lights.
 const TITLE_BAR_HEIGHT: f32 = 28.0;
+/// Where the Back button starts, after the traffic lights on macOS.
+const STEP_BUTTONS_LEFT: f32 = if cfg!(target_os = "macos") { 78.0 } else { 8.0 };
+const STEP_BUTTON_WIDTH: f32 = 24.0;
 const TAB_LABELS: [&str; 2] = ["Shell history", "Agent threads"];
 const DOCS_URL: &str = "https://docs.atuin.sh/";
 
@@ -39,6 +43,14 @@ struct Settings {
     threads: ThreadsSettings,
 }
 
+/// What Back and Forward return to.
+struct Place {
+    tab: Tab,
+    /// `Thread::id` of the open thread.
+    thread: Option<i64>,
+    history: HistorySettings,
+}
+
 pub struct Paths {
     pub history: PathBuf,
     pub threads: PathBuf,
@@ -51,8 +63,10 @@ pub struct App {
     history: HistoryView,
     threads: ThreadsView,
     menu: MenuBar,
-    /// The state the menu's check mark shows, set again only when the view's changes.
-    subagents_in_menu: Option<bool>,
+    trail: Trail<Place>,
+    /// What the menu shows of the app: the subagents check mark, and whether Back and Forward
+    /// are enabled. Set again only when the app's state changes.
+    in_menu: Option<(bool, bool, bool)>,
 }
 
 impl App {
@@ -64,7 +78,8 @@ impl App {
             .unwrap_or_default();
         Self {
             menu: MenuBar::install(&cc.egui_ctx),
-            subagents_in_menu: None,
+            trail: Trail::default(),
+            in_menu: None,
             tab: settings.tab,
             history: HistoryView::new(
                 cc.egui_ctx.clone(),
@@ -88,8 +103,10 @@ impl App {
     /// see those keys on macOS and do the same thing here instead.
     fn run(&mut self, ctx: &egui::Context, command: Command) {
         match command {
-            Command::ShowHistory => self.tab = Tab::History,
-            Command::ShowThreads => self.tab = Tab::Threads,
+            Command::ShowHistory => self.show_tab(Tab::History),
+            Command::ShowThreads => self.show_tab(Tab::Threads),
+            Command::Back => self.step(false),
+            Command::Forward => self.step(true),
             Command::ToggleSubagents => self.threads.toggle_subagents(),
             Command::Find => match self.tab {
                 Tab::History => self.history.find(),
@@ -116,7 +133,37 @@ impl App {
         ctx.request_repaint();
     }
 
-    /// The tabs, centred in the bar. On macOS the bar is the window's title bar: dragging it
+    fn place(&self) -> Place {
+        Place {
+            tab: self.tab,
+            thread: self.threads.selected(),
+            history: self.history.settings(),
+        }
+    }
+
+    fn show_tab(&mut self, tab: Tab) {
+        if tab != self.tab {
+            self.trail.leave(self.place());
+            self.tab = tab;
+        }
+    }
+
+    /// Goes to the previous place, or to the next one after that.
+    fn step(&mut self, forward: bool) {
+        let current = self.place();
+        let Some(place) = self.trail.step(forward, current) else {
+            return;
+        };
+        self.tab = place.tab;
+        self.history.restore(place.history);
+        if let Some(thread) = place.thread
+            && self.threads.selected() != Some(thread)
+        {
+            self.threads.reopen(thread);
+        }
+    }
+
+    /// The tabs, centred in the bar, and Back and Forward at its left. On macOS the bar is the window's title bar: dragging it
     /// moves the window, a double click zooms it, and the traffic lights keep their room.
     fn title_bar(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
@@ -132,7 +179,30 @@ impl App {
             egui::Rect::from_center_size(rect.center(), egui::vec2(260.0, height)),
             tabs,
         );
-        self.tab = Tab::ALL[index.min(Tab::ALL.len() - 1)];
+        self.show_tab(Tab::ALL[index.min(Tab::ALL.len() - 1)]);
+
+        let mut left = rect.left() + STEP_BUTTONS_LEFT;
+        for (forward, glyph, name, keys) in [
+            (false, "‹", "Back", "Cmd+["),
+            (true, "›", "Forward", "Cmd+]"),
+        ] {
+            let button = look::IconButton::new(glyph)
+                .font(egui::FontId::proportional(20.0))
+                .accessible_label(name)
+                .tooltip(format!("{name} ({keys})"));
+            let place = egui::Rect::from_min_size(
+                egui::pos2(left, rect.center().y - height / 2.0),
+                egui::vec2(STEP_BUTTON_WIDTH, height),
+            );
+            let enabled = self.trail.can_step(forward);
+            let clicked = ui
+                .add_enabled_ui(enabled, |ui| ui.put(place, button).clicked())
+                .inner;
+            if clicked {
+                self.step(forward);
+            }
+            left += STEP_BUTTON_WIDTH;
+        }
     }
 }
 
@@ -147,30 +217,48 @@ impl eframe::App for App {
         for command in self.menu.take_commands() {
             self.run(ui.ctx(), command);
         }
-        let (history, threads) = ui.ctx().input_mut(|input| {
-            (
-                input.consume_key(Modifiers::COMMAND, Key::Num1),
-                input.consume_key(Modifiers::COMMAND, Key::Num2),
-            )
-        });
-        if history {
-            self.tab = Tab::History;
-        }
-        if threads {
-            self.tab = Tab::Threads;
+        for (key, command) in [
+            (Key::Num1, Command::ShowHistory),
+            (Key::Num2, Command::ShowThreads),
+            (Key::OpenBracket, Command::Back),
+            (Key::CloseBracket, Command::Forward),
+        ] {
+            if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, key)) {
+                self.run(ui.ctx(), command);
+            }
         }
         egui::Panel::top("tabs")
             .exact_size(TITLE_BAR_HEIGHT)
             .frame(egui::Frame::new().fill(ui.visuals().panel_fill))
             .show(ui, |ui| self.title_bar(ui));
+        // Read before the views run, because they have already moved on when they report a jump.
+        let place = self.place();
         match self.tab {
-            Tab::History => self.history.ui(ui),
-            Tab::Threads => self.threads.ui(ui),
+            Tab::History => {
+                if self.history.ui(ui) {
+                    self.trail.leave(place);
+                }
+            }
+            Tab::Threads => match self.threads.ui(ui) {
+                Some(Outcome::Jumped) => self.trail.leave(place),
+                Some(Outcome::ShowHistory { millis, cwd }) => {
+                    self.trail.leave(place);
+                    self.tab = Tab::History;
+                    self.history.show_moment(millis, cwd.as_deref());
+                    ui.ctx().request_repaint();
+                }
+                None => {}
+            },
         }
-        let subagents = self.threads.subagents_shown();
-        if self.subagents_in_menu != Some(subagents) {
+        let (subagents, back, forward) = (
+            self.threads.subagents_shown(),
+            self.trail.can_step(false),
+            self.trail.can_step(true),
+        );
+        if self.in_menu != Some((subagents, back, forward)) {
             self.menu.set_subagents(subagents);
-            self.subagents_in_menu = Some(subagents);
+            self.menu.set_steps(back, forward);
+            self.in_menu = Some((subagents, back, forward));
         }
     }
 

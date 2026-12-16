@@ -167,6 +167,7 @@ pub enum Block {
 #[derive(Debug)]
 pub struct ToolCall {
     pub id: String,
+    pub name: String,
     /// The tool name and one line that says what the call did, such as the command or the file.
     pub title: String,
     /// The input as `field: value` lines.
@@ -358,6 +359,7 @@ fn tool_call(mut fields: Map<String, Value>) -> ToolCall {
         } else {
             format!("{name}  {summary}")
         },
+        name,
         input: tool_input(&input),
         output: None,
     }

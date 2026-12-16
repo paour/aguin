@@ -11,7 +11,10 @@ mod sqlite;
 mod theme;
 mod threads_db;
 mod threads_find;
+mod threads_rows;
 mod threads_view;
+mod trail;
+mod widgets;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
